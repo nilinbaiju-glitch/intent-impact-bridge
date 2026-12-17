@@ -1,0 +1,332 @@
+{
+  "Uuid": "23b75ec0-131f-4573-98d2-79c06ab3c9ef",
+  "IsCustomNode": false,
+  "Description": "",
+  "Name": "Intent-Impact Bridge",
+  "ElementResolver": {
+    "ResolutionMap": {}
+  },
+  "Inputs": [],
+  "Outputs": [],
+  "Nodes": [
+    {
+      "ConcreteType": "PythonNodeModels.PythonNode, PythonNodeModels",
+      "Code": "# Dynamo Python node (PythonNet3 / CPython3): export Revit element state for the intent-impact-bridge viewer.\r\n# Revit 2024-2027, no Dynamo packages. Read-only: no transaction is opened.\r\n# Inputs:  IN[0] save_as_baseline (bool)   IN[1] project folder (the one holding data/)\r\n#          IN[2] scope box name (case-insensitive; blank or unknown = nothing exported, names listed)\r\n#          IN[3] view name (optional, blank = whole model)   IN[4] workset name (optional)\r\n# Output:  one-line status string for a Watch node.\r\nimport clr, os, json, time, datetime\r\nclr.AddReference(\"RevitAPI\")\r\nclr.AddReference(\"RevitServices\")\r\nfrom Autodesk.Revit.DB import (FilteredElementCollector, FilteredWorksetCollector, WorksetKind, View,\r\n    ElementMulticategoryFilter, ElementWorksetFilter, BuiltInCategory, BuiltInParameter, ElementId,\r\n    UnitUtils, UnitTypeId, JoinGeometryUtils, FamilyInstance, Wall, StorageType, Options, ViewDetailLevel,\r\n    Outline, BoundingBoxIntersectsFilter)\r\nfrom System.Collections.Generic import List\r\nfrom RevitServices.Persistence import DocumentManager\r\n\r\nMAX_ELEMENTS = 1500          # hard cap so Revit and the browser stay responsive\r\nTOUCH_TOL_M = 0.05           # bounding boxes closer than this count as adjacent\r\nMESH_LABELS = (\"Walls\", \"Roofs\")  # categories exported as triangulated solids\r\nMAX_MESH_VERTS = 4000        # per element; a larger mesh falls back to the bounding box\r\nMESH_BUDGET = 150000         # per export; stays under the viewer's 200,000 vertex cap\r\nDOOR_FALLBACK_M = (0.9, 2.1, 0.2)  # width, height, depth when parameters are missing\r\nFT = UnitUtils.ConvertFromInternalUnits(1.0, UnitTypeId.Meters)  # metres per internal foot\r\nCATS = [(BuiltInCategory.OST_Walls, \"Walls\", 0.8), (BuiltInCategory.OST_Roofs, \"Roofs\", 0.8),\r\n        (BuiltInCategory.OST_Floors, \"Floors\", 0.8), (BuiltInCategory.OST_CurtainWallPanels, \"Curtain Panels\", 0.7),\r\n        (BuiltInCategory.OST_Doors, \"Doors\", 0.5), (BuiltInCategory.OST_Rooms, \"Rooms\", 0.6)]\r\nWEIGHT_PARAMS, CARBON_PARAMS, ZONE_PARAMS = (\"Intent_Weight\", \"IIB_Intent_Weight\"), (\"Carbon_kg\", \"IIB_Carbon_kg\"), (\"Zone\", \"IIB_Zone\")\r\nM2_PARAMS, M3_PARAMS = (\"Carbon_kg_per_m2\", \"IIB_Carbon_kg_per_m2\"), (\"Carbon_kg_per_m3\", \"IIB_Carbon_kg_per_m3\")\r\nROLE_PARAMS, ROLES = (\"Intent_Role\", \"IIB_Intent_Role\"), (\"primary\", \"secondary\", \"opening\", \"space\")\r\n\r\ndef _id(eid):  # ElementId.Value from 2024; IntegerValue kept for safety\r\n    return eid.Value if hasattr(eid, \"Value\") else eid.IntegerValue\r\n\r\ndef _m(feet):\r\n    return round(feet * FT, 4)\r\n\r\ndef _number(el, names, default):\r\n    for n in names:\r\n        p = el.LookupParameter(n)\r\n        if p is None or not p.HasValue:\r\n            continue\r\n        if p.StorageType == StorageType.Double:\r\n            return p.AsDouble()\r\n        if p.StorageType == StorageType.Integer:\r\n            return float(p.AsInteger())\r\n        try:\r\n            return float(p.AsString() or p.AsValueString())\r\n        except (TypeError, ValueError):\r\n            continue\r\n    return default\r\n\r\ndef _text(el, names):\r\n    for n in names:\r\n        p = el.LookupParameter(n)\r\n        if p is not None and p.HasValue and (p.AsString() or p.AsValueString()):\r\n            return p.AsString() or p.AsValueString()\r\n    return None\r\n\r\ndef _num_any(sources, names):  # instance first, then type\r\n    for src in sources:\r\n        v = _number(src, names, None) if src is not None else None\r\n        if v is not None:\r\n            return v\r\n    return None\r\n\r\ndef _qty(el, bip, power):  # computed area (power 2) or volume (power 3) in metric units\r\n    p = el.get_Parameter(bip)\r\n    if p is None or not p.HasValue or p.StorageType != StorageType.Double or p.AsDouble() <= 0:\r\n        return None\r\n    return round(p.AsDouble() * FT ** power, 3)\r\n\r\ndef _role(el, typ, label):\r\n    \"\"\"Intent role from an Intent_Role parameter, else wall function and structural flag.\"\"\"\r\n    for src in (el, typ):\r\n        r = (_text(src, ROLE_PARAMS) or \"\").strip().lower() if src is not None else \"\"\r\n        if r in ROLES:\r\n            return r\r\n    if label != \"Walls\":\r\n        return None  # the scorer falls back on the category\r\n    fn = typ.get_Parameter(BuiltInParameter.FUNCTION_PARAM) if typ is not None else None\r\n    st = el.get_Parameter(BuiltInParameter.WALL_STRUCTURAL_SIGNIFICANT)\r\n    exterior = fn is not None and fn.HasValue and fn.AsInteger() != 0  # 0 = Interior\r\n    structural = st is not None and st.HasValue and st.AsInteger() == 1\r\n    return \"primary\" if exterior or structural else \"secondary\"\r\n\r\ndef _name(el, label):\r\n    if label == \"Rooms\":\r\n        num, nm = el.get_Parameter(BuiltInParameter.ROOM_NUMBER), el.get_Parameter(BuiltInParameter.ROOM_NAME)\r\n        parts = [p.AsString() for p in (num, nm) if p is not None and p.AsString()]\r\n        return \" - \".join(parts) or \"Room\"\r\n    try:\r\n        return el.Name\r\n    except Exception:\r\n        return label\r\n\r\ndef _param_ft(sources, bips):\r\n    for src in sources:\r\n        for bip in bips:\r\n            p = src.get_Parameter(bip) if src is not None else None\r\n            if p is not None and p.HasValue and p.StorageType == StorageType.Double and p.AsDouble() > 0:\r\n                return p.AsDouble()\r\n    return None\r\n\r\ndef _box(verts):  # 8 corners (bottom 0-3, top 4-7) -> bounds, vertices, faces\r\n    lo = [min(v[k] for v in verts) for k in range(3)]\r\n    hi = [max(v[k] for v in verts) for k in range(3)]\r\n    faces = [[0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7]]\r\n    for i in range(4):\r\n        j = (i + 1) % 4\r\n        faces += [[i, j, j + 4], [i, j + 4, i + 4]]\r\n    return lo, hi, verts, faces\r\n\r\ndef _door_box(el):\r\n    \"\"\"Oriented box from location point, hand/facing and width/height; ignores swing arcs.\"\"\"\r\n    pt = getattr(getattr(el, \"Location\", None), \"Point\", None)\r\n    hand, face = getattr(el, \"HandOrientation\", None), getattr(el, \"FacingOrientation\", None)\r\n    if pt is None or hand is None or face is None:\r\n        return None\r\n    sources = (el, getattr(el, \"Symbol\", None))\r\n    fw, fh, fd = DOOR_FALLBACK_M\r\n    w = _param_ft(sources, (BuiltInParameter.DOOR_WIDTH, BuiltInParameter.FAMILY_WIDTH_PARAM))\r\n    h = _param_ft(sources, (BuiltInParameter.DOOR_HEIGHT, BuiltInParameter.FAMILY_HEIGHT_PARAM))\r\n    d = getattr(getattr(el, \"Host\", None), \"Width\", None)\r\n    w, h, d = (w * FT if w else fw), (h * FT if h else fh), (d * FT if d else fd)\r\n    o = [pt.X * FT, pt.Y * FT, pt.Z * FT]\r\n    verts = []\r\n    for z in (o[2], o[2] + h):\r\n        for s, t in ((-1, -1), (1, -1), (1, 1), (-1, 1)):\r\n            verts.append([round(o[0] + hand.X * s * w / 2 + face.X * t * d / 2, 4),\r\n                          round(o[1] + hand.Y * s * w / 2 + face.Y * t * d / 2, 4), round(z, 4)])\r\n    return _box(verts), round(w * h, 3)  # box, opening area in m2\r\n\r\ndef _solids(geom):\r\n    for g in geom or []:\r\n        inst = getattr(g, \"GetInstanceGeometry\", None)\r\n        if inst is not None:\r\n            for s in _solids(inst()):\r\n                yield s\r\n            continue\r\n        try:\r\n            if g.Faces.Size > 0 and g.Volume > 1e-9:  # only Solids have both; skip empty ones\r\n                yield g\r\n        except Exception:\r\n            pass\r\n\r\ndef _mesh(el, opts, budget):\r\n    \"\"\"Triangulated solids in metres, or None (falls back to the bounding box).\"\"\"\r\n    verts, index, faces = [], {}, []\r\n    try:\r\n        for solid in _solids(el.get_Geometry(opts)):\r\n            for face in solid.Faces:\r\n                tri_mesh = face.Triangulate()\r\n                for t in range(tri_mesh.NumTriangles if tri_mesh is not None else 0):\r\n                    tri, ids = tri_mesh.get_Triangle(t), []\r\n                    for k in range(3):\r\n                        p = tri.get_Vertex(k)\r\n                        key = (_m(p.X), _m(p.Y), _m(p.Z))\r\n                        if key not in index:\r\n                            index[key] = len(verts)\r\n                            verts.append(list(key))\r\n                        ids.append(index[key])\r\n                    if len(set(ids)) == 3:\r\n                        faces.append(ids)\r\n                    if len(verts) > MAX_MESH_VERTS:\r\n                        return None\r\n    except Exception:\r\n        return None  # invalid geometry\r\n    if not faces or len(verts) > budget[0]:\r\n        return None\r\n    budget[0] -= len(verts)\r\n    return verts, faces\r\n\r\ndef _inserts(el):\r\n    try:\r\n        return list(el.FindInserts(True, False, True, True))  # openings, doors, windows, embedded walls\r\n    except Exception:\r\n        return []\r\n\r\ndef _scope_box(doc, name):\r\n    \"\"\"Return (filter, scope box name) or (None, message listing the scope boxes in the model).\"\"\"\r\n    boxes = list(FilteredElementCollector(doc).OfCategory(BuiltInCategory.OST_VolumeOfInterest)\r\n                 .WhereElementIsNotElementType())\r\n    match = [b for b in boxes if name and b.Name.strip().lower() == name.lower()]\r\n    bb = match[0].get_BoundingBox(None) if match else None\r\n    if bb is None:\r\n        why = \"no scope box name given\" if not name else \"scope box not found: '%s'\" % name\r\n        names = \", \".join(sorted(b.Name for b in boxes)) or \"none in this model\"\r\n        return None, \"%s. Available scope boxes: %s\" % (why, names)\r\n    # Rotated scope boxes use their axis-aligned extents.\r\n    return BoundingBoxIntersectsFilter(Outline(bb.Min, bb.Max)), match[0].Name\r\n\r\ndef _collect(doc, sb_filter, sb_name, view_name, workset_name):\r\n    cats = List[BuiltInCategory]([c[0] for c in CATS])\r\n    col, source = FilteredElementCollector(doc), \"scope box \" + sb_name\r\n    if view_name:\r\n        found = [v for v in FilteredElementCollector(doc).OfClass(View) if not v.IsTemplate and v.Name == view_name]\r\n        if not found:\r\n            raise ValueError(\"view not found: \" + view_name)\r\n        col, source = FilteredElementCollector(doc, found[0].Id), source + \" in view \" + view_name\r\n    if workset_name:\r\n        if not doc.IsWorkshared:\r\n            raise ValueError(\"model is not workshared; clear the workset input\")\r\n        ws = [w for w in FilteredWorksetCollector(doc).OfKind(WorksetKind.UserWorkset) if w.Name == workset_name]\r\n        if not ws:\r\n            raise ValueError(\"workset not found: \" + workset_name)\r\n        col, source = col.WherePasses(ElementWorksetFilter(ws[0].Id)), source + \", workset \" + workset_name\r\n    col = col.WherePasses(sb_filter)\r\n    picked, truncated = [], False\r\n    for el in col.WherePasses(ElementMulticategoryFilter(cats)).WhereElementIsNotElementType():\r\n        if len(picked) >= MAX_ELEMENTS:\r\n            truncated = True\r\n            break\r\n        picked.append(el)\r\n    return picked, source, truncated\r\n\r\ndef _direct_links(doc, el):\r\n    ids = []\r\n    try:\r\n        ids.extend(JoinGeometryUtils.GetJoinedElements(doc, el))\r\n    except Exception:\r\n        pass  # rooms and some elements cannot join geometry\r\n    if isinstance(el, FamilyInstance):\r\n        for rel in (\"Host\", \"FromRoom\", \"ToRoom\"):\r\n            try:\r\n                other = getattr(el, rel)\r\n                if other is not None:\r\n                    ids.append(other.Id)\r\n            except Exception:\r\n                pass\r\n    if isinstance(el, Wall):\r\n        ids.extend(_inserts(el))\r\n    return ids\r\n\r\ndef _add_touching(records):\r\n    rows = sorted(records, key=lambda r: r[\"bounds_min\"][0])\r\n    for i, a in enumerate(rows):\r\n        for b in rows[i + 1:]:\r\n            if b[\"bounds_min\"][0] > a[\"bounds_max\"][0] + TOUCH_TOL_M:\r\n                break\r\n            if all(b[\"bounds_min\"][k] <= a[\"bounds_max\"][k] + TOUCH_TOL_M and\r\n                   a[\"bounds_min\"][k] <= b[\"bounds_max\"][k] + TOUCH_TOL_M for k in (1, 2)):\r\n                a[\"_links\"].add(b[\"id\"]); b[\"_links\"].add(a[\"id\"])\r\n\r\ndef _write(path, payload):\r\n    os.makedirs(os.path.dirname(path), exist_ok=True)\r\n    tmp = path + \".tmp\"\r\n    with open(tmp, \"w\", encoding=\"utf-8\") as f:\r\n        json.dump(payload, f, indent=2)\r\n    for attempt in range(3):  # the viewer server may be reading the old file\r\n        try:\r\n            return os.replace(tmp, path)\r\n        except PermissionError:\r\n            time.sleep(0.2)\r\n    raise IOError(\"could not replace \" + path + \" (file locked)\")\r\n\r\ndef main(inputs):\r\n    flag = inputs[0] if len(inputs) > 0 else False\r\n    baseline = flag if isinstance(flag, bool) else str(flag).strip().lower() in (\"true\", \"1\", \"yes\")\r\n    root = str(inputs[1] or \"\").strip() if len(inputs) > 1 else \"\"\r\n    sb_input, view_name, workset_name = [str(inputs[i] or \"\").strip() if len(inputs) > i else \"\" for i in (2, 3, 4)]\r\n    if not root or not os.path.isdir(root):\r\n        raise ValueError(\"project folder not found: '%s'\" % root)\r\n    doc = DocumentManager.Instance.CurrentDBDocument\r\n    sb_filter, sb_name = _scope_box(doc, sb_input)\r\n    if sb_filter is None:\r\n        return \"NOT EXPORTED: \" + sb_name  # nothing written, so the viewer keeps the last good state\r\n    labels = {_id(ElementId(c[0])): (c[1], c[2]) for c in CATS}\r\n    elements, source, truncated = _collect(doc, sb_filter, sb_name, view_name, workset_name)\r\n    uid_of = {_id(el.Id): el.UniqueId for el in elements}\r\n    records, skipped, meshed = [], 0, 0\r\n    opts, budget = Options(), [MESH_BUDGET]\r\n    opts.DetailLevel, opts.ComputeReferences = ViewDetailLevel.Fine, False\r\n    for el in elements:\r\n        bb = el.get_BoundingBox(None)\r\n        if bb is None or el.Category is None:\r\n            skipped += 1  # unplaced rooms, elements without geometry\r\n            continue\r\n        label, default_w = labels.get(_id(el.Category.Id), (el.Category.Name, 0.5))\r\n        lvl, typ = doc.GetElement(el.LevelId), doc.GetElement(el.GetTypeId())\r\n        carbon = _number(el, CARBON_PARAMS, None)  # explicit total; blank lets the scorer estimate\r\n        rec = {\"id\": el.UniqueId, \"category\": label, \"name\": _name(el, label),\r\n            \"type_name\": _name(typ, \"\") if typ is not None else None, \"intent_role\": _role(el, typ, label),\r\n            \"zone\": _text(el, ZONE_PARAMS) or (lvl.Name if lvl is not None else \"Unzoned\"),\r\n            \"bounds_min\": [_m(bb.Min.X), _m(bb.Min.Y), _m(bb.Min.Z)],\r\n            \"bounds_max\": [_m(bb.Max.X), _m(bb.Max.Y), _m(bb.Max.Z)],\r\n            \"intent_weight\": round(min(1.0, max(0.0, _number(el, WEIGHT_PARAMS, default_w))), 3),\r\n            \"carbon_kg\": round(carbon, 1) if carbon is not None else None,\r\n            \"carbon_kg_per_m2\": _num_any((el, typ), M2_PARAMS), \"carbon_kg_per_m3\": _num_any((el, typ), M3_PARAMS),\r\n            \"area_m2\": _qty(el, BuiltInParameter.HOST_AREA_COMPUTED, 2),\r\n            \"volume_m3\": _qty(el, BuiltInParameter.HOST_VOLUME_COMPUTED, 3),\r\n            \"_links\": {uid_of[_id(i)] for i in _direct_links(doc, el) if _id(i) in uid_of}}\r\n        if label == \"Doors\":\r\n            door = _door_box(el)\r\n            if door is not None:\r\n                (rec[\"bounds_min\"], rec[\"bounds_max\"], rec[\"vertices\"], rec[\"faces\"]), rec[\"area_m2\"] = door\r\n            host = getattr(el, \"Host\", None)\r\n            if host is not None and _id(host.Id) in uid_of:\r\n                rec[\"host_id\"] = uid_of[_id(host.Id)]\r\n        elif label in MESH_LABELS:\r\n            mesh = _mesh(el, opts, budget)\r\n            if mesh is not None:\r\n                rec[\"vertices\"], rec[\"faces\"] = mesh\r\n                meshed += 1\r\n        if label == \"Walls\":\r\n            ins = _inserts(el)\r\n            rec[\"opening_count\"] = len(ins)\r\n            rec[\"opening_ids\"] = sorted(uid_of[_id(i)] for i in ins if _id(i) in uid_of)\r\n        records.append(rec)\r\n    _add_touching(records)\r\n    for r in records:\r\n        r[\"connected_ids\"] = sorted(r.pop(\"_links\") - {r[\"id\"]})\r\n    payload = {\"metadata\": {\"project_name\": doc.Title, \"source\": source, \"truncated\": truncated,\r\n                            \"timestamp\": datetime.datetime.utcnow().strftime(\"%Y-%m-%dT%H:%M:%SZ\"),\r\n                            \"element_count\": len(records)}, \"elements\": records}\r\n    name = \"baseline_state.json\" if baseline else \"latest_state.json\"\r\n    _write(os.path.join(root, \"data\", name), payload)\r\n    note = \" (capped at %d)\" % MAX_ELEMENTS if truncated else \"\"\r\n    return \"OK: %d elements (%d meshed) from %s written to data/%s%s; %d skipped.\" % (\r\n        len(records), meshed, source, name, note, skipped)\r\n\r\ntry:\r\n    OUT = main(IN)\r\nexcept Exception as exc:\r\n    OUT = \"ERROR: %s\" % exc\r\n",
+      "Engine": "PythonNet3",
+      "VariableInputPorts": true,
+      "Id": "1eab8295d579459d89af5c4029136d40",
+      "NodeType": "PythonScriptNode",
+      "Inputs": [
+        {
+          "Id": "8622c85336b84dfd89302c925ed04edc",
+          "Name": "baseline",
+          "Description": "Control the maxiumum number of elements run in one operation",
+          "UsingDefaultValue": false,
+          "Level": 2,
+          "UseLevels": false,
+          "KeepListStructure": false
+        },
+        {
+          "Id": "4caa532f71154fe9bec5d47d2daa8491",
+          "Name": "file_path",
+          "Description": "Location of your baseline file in your system",
+          "UsingDefaultValue": false,
+          "Level": 2,
+          "UseLevels": false,
+          "KeepListStructure": false
+        },
+        {
+          "Id": "45d7f3eaec884a5ab63b862bfd7e7701",
+          "Name": "IN[2]",
+          "Description": "Input #2",
+          "UsingDefaultValue": false,
+          "Level": 2,
+          "UseLevels": false,
+          "KeepListStructure": false
+        }
+      ],
+      "Outputs": [
+        {
+          "Id": "253fe8009ada4c0da006dd07fea50a35",
+          "Name": "OUT",
+          "Description": "Result of the python script",
+          "UsingDefaultValue": false,
+          "Level": 2,
+          "UseLevels": false,
+          "KeepListStructure": false
+        }
+      ],
+      "Replication": "Disabled",
+      "Description": "Runs an embedded Python script."
+    },
+    {
+      "ConcreteType": "CoreNodeModels.Input.BoolSelector, CoreNodeModels",
+      "Id": "d174fd3c6d584a28b0936e09d3714c31",
+      "NodeType": "BooleanInputNode",
+      "Inputs": [],
+      "Outputs": [
+        {
+          "Id": "b0923584773140e591b9fb82f420a14c",
+          "Name": "",
+          "Description": "Boolean",
+          "UsingDefaultValue": false,
+          "Level": 2,
+          "UseLevels": false,
+          "KeepListStructure": false
+        }
+      ],
+      "Replication": "Disabled",
+      "Description": "Enables selection between True and False",
+      "InputValue": false
+    },
+    {
+      "ConcreteType": "CoreNodeModels.Watch, CoreNodeModels",
+      "WatchWidth": 420.0,
+      "WatchHeight": 400.6666666666667,
+      "Id": "2a65d78c8f204759bac3e726249e4f73",
+      "NodeType": "ExtensionNode",
+      "Inputs": [
+        {
+          "Id": "34302fd1291c4470aa11906b14760946",
+          "Name": "",
+          "Description": "Node to show output from",
+          "UsingDefaultValue": false,
+          "Level": 2,
+          "UseLevels": false,
+          "KeepListStructure": false
+        }
+      ],
+      "Outputs": [
+        {
+          "Id": "8f6948e6686d4df981a9a6c4425f823b",
+          "Name": "",
+          "Description": "Node output",
+          "UsingDefaultValue": false,
+          "Level": 2,
+          "UseLevels": false,
+          "KeepListStructure": false
+        }
+      ],
+      "Replication": "Disabled",
+      "Description": "Visualizes a node's output"
+    },
+    {
+      "ConcreteType": "Dynamo.Graph.Nodes.CodeBlockNodeModel, DynamoCore",
+      "Id": "85530474d2b84b2eb66e30d2eb6b0460",
+      "NodeType": "CodeBlockNode",
+      "Inputs": [
+        {
+          "Id": "fedbb6c4f450494da0ae05e6a458c659",
+          "Name": "t",
+          "Description": "t",
+          "UsingDefaultValue": false,
+          "Level": 2,
+          "UseLevels": false,
+          "KeepListStructure": false
+        }
+      ],
+      "Outputs": [
+        {
+          "Id": "25e81fd354594250bd6a01628e17fc6c",
+          "Name": "conditional",
+          "Description": "(t == null ? \"\" : \"C:/path/to/intent-impact-bridge\")",
+          "UsingDefaultValue": false,
+          "Level": 2,
+          "UseLevels": false,
+          "KeepListStructure": false
+        }
+      ],
+      "Replication": "Disabled",
+      "Description": "Allows for DesignScript code to be authored directly",
+      "Code": "t == null ? \"\" : \"C:/path/to/intent-impact-bridge\";"
+    },
+    {
+      "ConcreteType": "Dynamo.Graph.Nodes.ZeroTouch.DSFunction, DynamoCore",
+      "Id": "25954a15873f4254a8ce60beabcc55a5",
+      "NodeType": "FunctionNode",
+      "Inputs": [],
+      "Outputs": [
+        {
+          "Id": "02568c84e843431496cb8336e33b1894",
+          "Name": "dateTime",
+          "Description": "DateTime representing the present time",
+          "UsingDefaultValue": false,
+          "Level": 2,
+          "UseLevels": false,
+          "KeepListStructure": false
+        }
+      ],
+      "FunctionSignature": "DSCore.DateTime.Now",
+      "Replication": "Auto",
+      "Description": "The current system date and time.\n\nDateTime.Now: var"
+    },
+    {
+      "ConcreteType": "Dynamo.Graph.Nodes.CodeBlockNodeModel, DynamoCore",
+      "Id": "b5b0c3a32a464db4874435246e9f2ef6",
+      "NodeType": "CodeBlockNode",
+      "Inputs": [],
+      "Outputs": [
+        {
+          "Id": "2236fb275a224e18aded6a32a0d88c73",
+          "Name": "string",
+          "Description": "\"Building\"",
+          "UsingDefaultValue": false,
+          "Level": 2,
+          "UseLevels": false,
+          "KeepListStructure": false
+        }
+      ],
+      "Replication": "Disabled",
+      "Description": "Allows for DesignScript code to be authored directly",
+      "Code": "\"Building\";"
+    }
+  ],
+  "Connectors": [
+    {
+      "Start": "253fe8009ada4c0da006dd07fea50a35",
+      "End": "34302fd1291c4470aa11906b14760946",
+      "Id": "5d7f07d2e10c465bb821ff1e23a33e14",
+      "IsHidden": "False"
+    },
+    {
+      "Start": "b0923584773140e591b9fb82f420a14c",
+      "End": "8622c85336b84dfd89302c925ed04edc",
+      "Id": "0f3e08b0b0a340479d4888536470c7a3",
+      "IsHidden": "False"
+    },
+    {
+      "Start": "25e81fd354594250bd6a01628e17fc6c",
+      "End": "4caa532f71154fe9bec5d47d2daa8491",
+      "Id": "5df0f1ee61f641fea029461fcb80bb26",
+      "IsHidden": "False"
+    },
+    {
+      "Start": "02568c84e843431496cb8336e33b1894",
+      "End": "fedbb6c4f450494da0ae05e6a458c659",
+      "Id": "95014da0bb6848619d5958ad999522e8",
+      "IsHidden": "False"
+    },
+    {
+      "Start": "2236fb275a224e18aded6a32a0d88c73",
+      "End": "45d7f3eaec884a5ab63b862bfd7e7701",
+      "Id": "c24af2f7e1e848c2afc8de410d9bd688",
+      "IsHidden": "False"
+    }
+  ],
+  "Dependencies": [],
+  "NodeLibraryDependencies": [],
+  "EnableLegacyPolyCurveBehavior": true,
+  "Thumbnail": "",
+  "GraphDocumentationURL": null,
+  "ExtensionWorkspaceData": [
+    {
+      "ExtensionGuid": "28992e1d-abb9-417f-8b1b-05e053bee670",
+      "Name": "Properties",
+      "Version": "4.2",
+      "Data": {}
+    },
+    {
+      "ExtensionGuid": "DFBD9CC0-DB40-457A-939E-8C8555555A9D",
+      "Name": "Generative Design",
+      "Version": "10.3",
+      "Data": {}
+    }
+  ],
+  "Author": "",
+  "Linting": {
+    "activeLinter": "None",
+    "activeLinterId": "7b75fb44-43fd-4631-a878-29f4d5d8399a",
+    "warningCount": 0,
+    "errorCount": 0
+  },
+  "Bindings": [],
+  "View": {
+    "Dynamo": {
+      "ScaleFactor": 1.0,
+      "HasRunWithoutCrash": true,
+      "IsVisibleInDynamoLibrary": true,
+      "Version": "4.2.1.5887",
+      "RunType": "Periodic",
+      "RunPeriod": "3000"
+    },
+    "Camera": {
+      "Name": "_Background Preview",
+      "EyeX": -17.0,
+      "EyeY": 24.0,
+      "EyeZ": 50.0,
+      "LookX": 12.0,
+      "LookY": -13.0,
+      "LookZ": -58.0,
+      "UpX": 0.0,
+      "UpY": 1.0,
+      "UpZ": 0.0
+    },
+    "ConnectorPins": [],
+    "NodeViews": [
+      {
+        "Id": "1eab8295d579459d89af5c4029136d40",
+        "Name": "Exporter",
+        "IsSetAsInput": false,
+        "IsSetAsOutput": false,
+        "Excluded": false,
+        "ShowGeometry": true,
+        "X": 561.4801440334022,
+        "Y": 402.24901650343816
+      },
+      {
+        "Id": "d174fd3c6d584a28b0936e09d3714c31",
+        "Name": "Baseline/Current",
+        "IsSetAsInput": false,
+        "IsSetAsOutput": false,
+        "Excluded": false,
+        "ShowGeometry": true,
+        "X": 168.2050459489343,
+        "Y": 290.9884464110048
+      },
+      {
+        "Id": "2a65d78c8f204759bac3e726249e4f73",
+        "Name": "Watch",
+        "IsSetAsInput": false,
+        "IsSetAsOutput": false,
+        "Excluded": false,
+        "ShowGeometry": true,
+        "X": 914.8778595213514,
+        "Y": 325.50562729861576
+      },
+      {
+        "Id": "85530474d2b84b2eb66e30d2eb6b0460",
+        "Name": "File Location",
+        "IsSetAsInput": false,
+        "IsSetAsOutput": false,
+        "Excluded": false,
+        "ShowGeometry": true,
+        "X": -229.79864732488284,
+        "Y": 483.1606301956168
+      },
+      {
+        "Id": "25954a15873f4254a8ce60beabcc55a5",
+        "Name": "DateTime.Now",
+        "IsSetAsInput": false,
+        "IsSetAsOutput": false,
+        "Excluded": false,
+        "ShowGeometry": true,
+        "X": -518.7946391405867,
+        "Y": 625.8911367196329
+      },
+      {
+        "Id": "b5b0c3a32a464db4874435246e9f2ef6",
+        "Name": "Code Block",
+        "IsSetAsInput": false,
+        "IsSetAsOutput": false,
+        "Excluded": false,
+        "ShowGeometry": true,
+        "X": 281.52759409434907,
+        "Y": 694.4380777588148
+      }
+    ],
+    "Annotations": [],
+    "X": 377.75410863670356,
+    "Y": -33.06409960114911,
+    "Zoom": 0.7102733640909461
+  }
+}

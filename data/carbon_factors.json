@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "source": "sample_ice_v3_estimate",
+  "lifecycle_stage": "A1-A3",
+  "note": "Sample figures rounded from ICE v3 style averages, for testing only. Biogenic carbon in timber is not counted. Replace with project EPD values before relying on any total. A material is matched to the first factor whose keyword appears in its name (case ignored).",
+  "factors": [
+    {"id": "metal_stud_framing", "keywords": ["metal stud", "stud layer"], "kgCO2e_per_m2": 11,
+     "note": "Light gauge steel studs per m2 of wall. The layer volume is mostly air, so area is used."},
+    {"id": "paint", "keywords": ["paint"], "kgCO2e_per_m2": 0.6, "note": "Two coats."},
+    {"id": "glass", "keywords": ["glass", "glazing"], "kgCO2e_per_m3": 3600},
+    {"id": "aluminium", "keywords": ["aluminium", "aluminum"], "kgCO2e_per_m3": 35000},
+    {"id": "steel", "keywords": ["steel"], "kgCO2e_per_m3": 12000},
+    {"id": "brick", "keywords": ["brick"], "kgCO2e_per_m3": 400},
+    {"id": "concrete_block", "keywords": ["block", "masonry", "cmu"], "kgCO2e_per_m3": 140},
+    {"id": "concrete", "keywords": ["concrete", "slab", "screed", "cement"], "kgCO2e_per_m3": 250},
+    {"id": "stone", "keywords": ["stone", "rubble", "granite", "limestone", "slate"], "kgCO2e_per_m3": 230},
+    {"id": "plasterboard", "keywords": ["gypsum", "plasterboard", "wall board", "drywall"], "kgCO2e_per_m3": 270},
+    {"id": "insulation", "keywords": ["insulation", "mineral wool"], "kgCO2e_per_m3": 50},
+    {"id": "timber", "keywords": ["wood", "timber", "birch", "oak", "plywood", "clt"], "kgCO2e_per_m3": 200},
+    {"id": "landscape", "keywords": ["grass", "soil", "earth"], "kgCO2e_per_m3": 0,
+     "note": "Site materials are outside the building's A1-A3 scope."}
+  ]
+}

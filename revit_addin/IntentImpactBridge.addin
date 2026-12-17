@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Template manifest. install-addin.ps1 copies this into the Revit add-ins folder and fills in the
+  Assembly path. To do it by hand, replace ASSEMBLY_PATH with the full path to the built DLL, for example
+  C:\...\intent-impact-bridge\revit_addin\bin\Release\2026\IntentImpactBridge.dll
+-->
+<RevitAddIns>
+  <AddIn Type="Application">
+    <Name>Intent Impact Bridge</Name>
+    <Assembly>ASSEMBLY_PATH</Assembly>
+    <AddInId>6E0D9C1A-4F7B-4B8E-9D2C-3A5F1E7B2C40</AddInId>
+    <FullClassName>IntentImpactBridge.App</FullClassName>
+    <VendorId>IIB</VendorId>
+    <VendorDescription>Intent Impact Bridge</VendorDescription>
+  </AddIn>
+</RevitAddIns>

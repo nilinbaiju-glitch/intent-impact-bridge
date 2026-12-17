@@ -1,0 +1,42 @@
+{
+  "schema_version": 1,
+  "note": "Design rules checked against every revision. Each rule needs a unique id and a type. applies_to narrows the elements checked: category, role, family_name, name_contains or ids, all of which must match. Thresholds here are samples: set the figures that apply to your project.",
+  "rules": [
+    {
+      "id": "door_clear_width",
+      "type": "min_door_width_m",
+      "value": 0.80,
+      "applies_to": {"category": "Doors"},
+      "reason": "Approved Doc M accessible door width (sample threshold)"
+    },
+    {
+      "id": "room_min_area",
+      "type": "min_room_area_m2",
+      "value": 6.5,
+      "max_drop_pct": 10,
+      "applies_to": {"category": "Rooms"},
+      "reason": "Rooms must keep their briefed area"
+    },
+    {
+      "id": "primary_grid_lock",
+      "type": "max_shift_m",
+      "value": 0.025,
+      "applies_to": {"role": "primary"},
+      "reason": "Primary structure, envelope and datum lock"
+    },
+    {
+      "id": "partition_shift",
+      "type": "max_shift_m",
+      "value": 0.30,
+      "applies_to": {"role": "secondary"},
+      "reason": "Internal partitions may move up to 300 mm"
+    },
+    {
+      "id": "keep_primary_and_openings",
+      "type": "preserve_element",
+      "include_hosted_openings": true,
+      "applies_to": {"role": "primary"},
+      "reason": "Deleting primary structure, envelope or its openings needs sign-off"
+    }
+  ]
+}

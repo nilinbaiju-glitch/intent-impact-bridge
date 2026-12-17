@@ -1,0 +1,22 @@
+# Build output
+revit_addin/bin/
+revit_addin/obj/
+
+# Python
+__pycache__/
+*.pyc
+
+# Written at run time by the add-in and the server
+data/latest_state.json
+data/baseline_*.json
+data/baselines_index.json
+data/addin_settings.json
+data/*.tmp
+
+# Revit and media
+*.rvt
+*.rfa
+*.000?.rvt
+*.mov
+*.mp4
+_backup*/
